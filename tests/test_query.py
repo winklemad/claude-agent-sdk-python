@@ -17,12 +17,13 @@ import pytest
 from claude_agent_sdk import (
     AssistantMessage,
     ClaudeAgentOptions,
+    PermissionResultAllow,
     ResultMessage,
     create_sdk_mcp_server,
     query,
     tool,
 )
-from claude_agent_sdk._errors import ProcessError
+from claude_agent_sdk._errors import CLIConnectionError, ProcessError
 from claude_agent_sdk._internal.query import Query
 from claude_agent_sdk.types import HookMatcher
 
@@ -542,6 +543,137 @@ class TestNoTimeoutForHooksAndMcpServers:
 
             await q.wait_for_result_and_end_input()
             mock_transport.end_input.assert_called_once()
+
+        anyio.run(_test)
+
+
+_CAN_USE_TOOL_CONTROL_REQUEST = {
+    "type": "control_request",
+    "request_id": "perm_1",
+    "request": {
+        "subtype": "can_use_tool",
+        "tool_name": "Bash",
+        "input": {"command": "ls"},
+    },
+}
+
+
+class TestCanUseToolKeepsStdinOpen:
+    """A can_use_tool callback answers permission requests the CLI sends back
+    over stdin after the prompt, so stdin must stay open until the first result
+    — exactly like hooks and SDK MCP servers."""
+
+    def test_can_use_tool_waits_for_result_before_closing_stdin(self):
+        """wait_for_result_and_end_input() must defer end_input() until the
+        result event when a can_use_tool callback is configured, even with no
+        hooks or SDK MCP servers."""
+
+        async def _test():
+            mock_transport = _make_mock_transport(messages=[])
+            end_input_called = anyio.Event()
+
+            async def tracking_end_input():
+                end_input_called.set()
+
+            mock_transport.end_input = tracking_end_input
+
+            async def can_use_tool(tool_name, tool_input, context):
+                return PermissionResultAllow()
+
+            q = Query(
+                transport=mock_transport,
+                is_streaming_mode=True,
+                can_use_tool=can_use_tool,
+            )
+
+            async with anyio.create_task_group() as tg:
+
+                async def wait_then_check():
+                    await anyio.sleep(0.05)
+                    # stdin still open — the first result has not arrived yet
+                    assert not end_input_called.is_set()
+                    q._first_result_event.set()
+                    await anyio.sleep(0.05)
+                    assert end_input_called.is_set()
+
+                tg.start_soon(q.wait_for_result_and_end_input)
+                tg.start_soon(wait_then_check)
+
+        anyio.run(_test)
+
+    def test_async_iterable_can_use_tool_control_request_succeeds(self):
+        """A can_use_tool control request arriving after the prompt is answered
+        successfully — the permission decision is written back over stdin
+        because stdin is not closed prematurely."""
+
+        async def _test():
+            # Model the real transport: end_input() closes stdin and any later
+            # write() then fails, mirroring SubprocessCLITransport.
+            stdin_open = True
+            writes = []
+
+            async def tracking_write(data):
+                if not stdin_open:
+                    raise CLIConnectionError(
+                        "ProcessTransport is not ready for writing"
+                    )
+                writes.append(data)
+
+            async def closing_end_input():
+                nonlocal stdin_open
+                stdin_open = False
+
+            mock_transport = AsyncMock()
+            mock_transport.write = tracking_write
+            mock_transport.connect = AsyncMock()
+            mock_transport.close = AsyncMock()
+            mock_transport.end_input = closing_end_input
+            mock_transport.is_ready = Mock(return_value=True)
+
+            async def mock_receive():
+                # Permission ask arrives after the prompt, during generation.
+                yield _CAN_USE_TOOL_CONTROL_REQUEST
+                for msg in _ASSISTANT_AND_RESULT:
+                    yield msg
+
+            mock_transport.read_messages = mock_receive
+
+            async def can_use_tool(tool_name, tool_input, context):
+                return PermissionResultAllow()
+
+            async def prompt_stream():
+                yield {
+                    "type": "user",
+                    "message": {"role": "user", "content": "Use the tool"},
+                }
+
+            with (
+                patch(
+                    "claude_agent_sdk._internal.client.SubprocessCLITransport"
+                ) as mock_cls,
+                patch(
+                    "claude_agent_sdk._internal.query.Query.initialize",
+                    new_callable=AsyncMock,
+                ),
+            ):
+                mock_cls.return_value = mock_transport
+
+                messages = []
+                async for msg in query(
+                    prompt=prompt_stream(),
+                    options=ClaudeAgentOptions(can_use_tool=can_use_tool),
+                ):
+                    messages.append(msg)
+
+            assert len(messages) == 2
+            assert isinstance(messages[0], AssistantMessage)
+            assert isinstance(messages[1], ResultMessage)
+
+            control_responses = [
+                json.loads(w.rstrip("\n")) for w in writes if "control_response" in w
+            ]
+            assert len(control_responses) == 1
+            assert control_responses[0]["response"]["subtype"] == "success"
 
         anyio.run(_test)
 
